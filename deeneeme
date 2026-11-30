@@ -1,0 +1,423 @@
+import os
+import string
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+from scipy.stats import norm
+from sklearn.linear_model import LinearRegression
+import statsmodels.api as sm
+from dateutil.relativedelta import relativedelta
+from pandas.tseries.offsets import MonthBegin, MonthEnd
+
+dfData_macro =pd.read_excel('macro-economic-indicators-final.xlsx')
+
+dfData=pd.read_excel('NMD_DATA.xlsx')
+
+# Normalize and parse date formats
+dfData['DATA_DATE_new'] = dfData['DATA_DATE'].astype(str).str[:10]
+dfData['DATA_DATE'] = pd.to_datetime(dfData['DATA_DATE_new'])
+
+# Align macroeconomic data to end-of-month
+dfData_macro['DATE'] = dfData_macro['YEAR_MONTH'].astype(str) + "-01"
+dfData_macro['DATE_new'] = dfData_macro['DATE'].apply(lambda x: (pd.to_datetime(x) + relativedelta(months=1) - pd.Timedelta(days=1)))
+dfData_macro['DATE'] = pd.to_datetime(dfData_macro['DATE_new'])
+
+# Create year-month column for merge
+dfData['YEAR_MONTH'] = dfData['DATA_DATE'].dt.strftime('%Y-%m')
+
+# Aggregate the deposit data by month, currency, and customer type
+dfData_agg = dfData.groupby(['YEAR_MONTH', 'CURRENCY_CODE', 'CUST_TYPE'], as_index=False).agg({
+    'AVERAGE_BALANCE_TL_NEW': 'sum',
+    'EOM_BALANCE_TL_NEW': 'sum',
+    'ACCOUNT_COUNT': 'sum'
+}).sort_values(by=['CUST_TYPE','CURRENCY_CODE','YEAR_MONTH'])
+
+# Merge with macroeconomic data
+dfData_agg_all = pd.merge(
+    dfData_agg,
+    dfData_macro[['YEAR_MONTH', 'USDTRY', 'EURTRY', '1M_ZERO_TRY', 'CPI_VALUE']],
+    on='YEAR_MONTH',
+    how='left'
+)
+
+# ------------------------------------
+# Prepare modeling dataset for the relevant segment
+# ------------------------------------
+
+# Filter data based on the segment
+model_segment = dfData_agg_all[
+    (dfData_agg_all['CURRENCY_CODE'] == 'TRY') &
+    (dfData_agg_all['CUST_TYPE'] == 'RETAIL') &
+    (dfData_agg_all['YEAR_MONTH'] <= '2024-12')
+]
+
+# Identify latest available observation
+max_year_month = model_segment['YEAR_MONTH'].max()
+
+# Aggregate again in case of duplicate entries
+model_segment = model_segment.groupby(['YEAR_MONTH', 'CURRENCY_CODE'], as_index=False).agg({
+    'AVERAGE_BALANCE_TL_NEW': 'sum',
+    'EOM_BALANCE_TL_NEW': 'sum',
+    'ACCOUNT_COUNT': 'sum',
+    '1M_ZERO_TRY': 'mean',
+    'EURTRY': 'mean',
+    'USDTRY': 'mean',
+    'CPI_VALUE': 'mean'
+}).rename(columns={'1M_ZERO_TRY': 'X1M_ZERO_TRY'}).sort_values(by='YEAR_MONTH')
+
+model_segment
+
+ #Feature engineering for modeling
+# ------------------------------------
+
+# Inflation-adjusted average balance
+model_segment['AVERAGE_BALANCE_TL_NEW_INF'] = model_segment['AVERAGE_BALANCE_TL_NEW'] / model_segment['CPI_VALUE']
+
+# Per capita inflation-adjusted balance
+model_segment['AVERAGE_BALANCE_TL_NEW_PERCAPITA'] = model_segment['AVERAGE_BALANCE_TL_NEW_INF'] / model_segment['ACCOUNT_COUNT']
+
+# Log-transform of per capita balance
+model_segment['LN_AVERAGE_BALANCE_TL_NEW_PERCAPITA'] = np.log(model_segment['AVERAGE_BALANCE_TL_NEW_PERCAPITA'])
+
+# Create lag features for regression modeling
+model_segment['LAG_LN_AVERAGE_BALANCE_TL_NEW_PERCAPITA'] = model_segment['LN_AVERAGE_BALANCE_TL_NEW_PERCAPITA'].shift(1)
+model_segment['LAG_X1M_ZERO_TRY'] = model_segment['X1M_ZERO_TRY'].shift(1)
+model_segment['LAG_USDTRY'] = model_segment['USDTRY'].shift(1)
+model_segment['LAG_EURTRY'] = model_segment['EURTRY'].shift(1)
+
+# Calculate lagged differences of macro variables
+model_segment['LAG_DIF_X1M_ZERO_TRY'] = model_segment['X1M_ZERO_TRY'] - model_segment['LAG_X1M_ZERO_TRY']
+model_segment['LAG_DIF_USDTRY'] = model_segment['USDTRY'] - model_segment['LAG_USDTRY']
+model_segment['LAG_DIF_EURTRY'] = model_segment['EURTRY'] - model_segment['LAG_EURTRY']
+
+# Inflation change and percent change
+model_segment['LAG_CPI_VALUE'] = model_segment['CPI_VALUE'].shift(1)
+model_segment['CPI_VALUE_DIF'] = model_segment['CPI_VALUE'] - model_segment['LAG_CPI_VALUE']
+model_segment['CPI_VALUE_PERC_DIF'] = model_segment['CPI_VALUE_DIF'] / model_segment['LAG_CPI_VALUE']
+
+# Create proper datetime column
+model_segment['DATA_DATE'] = pd.to_datetime(model_segment['YEAR_MONTH']) + MonthEnd(0)
+
+# Sort for modeling continuity
+model_segment = model_segment.sort_values(['CURRENCY_CODE', 'YEAR_MONTH'])
+
+# ------------------------------------
+# Visualization of target variable
+# ------------------------------------
+
+# Remove initial rows with NaN due to lagging
+model_segment = model_segment.iloc[4:].reset_index(drop=True)
+
+plt.figure(figsize=(10,6))
+sns.lineplot(data=model_segment, x='DATA_DATE', y='LN_AVERAGE_BALANCE_TL_NEW_PERCAPITA', color='red')
+plt.title('LN_AVERAGE_BALANCE_TL_NEW_PERCAPITA over Time')
+plt.xlabel('DATA_DATE')
+plt.ylabel('LN_AVERAGE_BALANCE_TL_NEW_PERCAPITA')
+plt.show()
+
+# Display final data used in modeling
+print(model_segment.tail())
+print(model_segment['DATA_DATE'].min())
+
+# ------------------------------------
+# Linear regression model
+# ------------------------------------
+
+# Define independent (X) and dependent (y) variables
+X = model_segment[['LAG_LN_AVERAGE_BALANCE_TL_NEW_PERCAPITA', 'X1M_ZERO_TRY','CPI_VALUE_DIF']]
+X = sm.add_constant(X) 
+y = model_segment['LN_AVERAGE_BALANCE_TL_NEW_PERCAPITA']
+
+# Fit linear regression model
+objLinEst = sm.OLS(y, X, missing='drop').fit()
+print(objLinEst.summary())
+
+# Calculate model residuals
+model_segment['Errors'] = model_segment['LN_AVERAGE_BALANCE_TL_NEW_PERCAPITA'] - objLinEst.fittedvalues
+
+# Update DATA_DATE again for accuracy
+model_segment['DATA_DATE'] = pd.to_datetime(model_segment['YEAR_MONTH']) + MonthEnd(0)
+
+# ------------------------------------
+# Prepare Monte Carlo simulation inputs
+# ------------------------------------
+
+# Define historical period start
+dtStart = model_segment['DATA_DATE'].min()
+iNHistObs = len(model_segment)
+
+# Generate sequence of observation dates
+vSeqDates = pd.date_range(start=dtStart, periods=iNHistObs, freq='MS')  # Monthly start
+dtEnd = vSeqDates[-1]
+
+# Set simulation parameters
+iNSimStep = 360  # Number of steps to simulate (e.g., future months)
+iNSim = 10000    # Number of Monte Carlo simulations
+
+# Define quantiles to capture uncertainty
+mPercs = np.array([0.00,0.001,0.010,0.050,0.100,0.250,0.500,
+                   0.750,0.900,0.950,0.990,0.999,1.000])
+quant_names = ["quant{:0.3f}".format(p) for p in mPercs]
+
+# Prepare fitted values and residual errors for resampling
+fitted_vals = objLinEst.fittedvalues.values
+errors = model_segment['Errors'].values
+
+# Generate simulation matrix using bootstrapped residuals
+mSampleCore = np.tile(fitted_vals[:, np.newaxis], (1, iNSim)) + \
+              np.random.choice(errors, size=(iNHistObs, iNSim), replace=True)
+
+# Initialize arrays for percentiles and standard deviations
+mPercentilesCore = np.empty((iNHistObs, len(mPercs)))
+vStdCore = np.empty(iNHistObs)
+
+# Calculate empirical percentiles and standard deviations
+for ii in range(iNHistObs):
+    mPercentilesCore[ii, :] = np.quantile(mSampleCore[ii, :], mPercs)
+    vStdCore[ii] = np.std(mSampleCore[ii, :])
+
+# ------------------------------------
+# Create DataFrames from Simulation Results
+# ------------------------------------
+
+# Convert simulation percentiles and standard deviations to DataFrame formats
+mPercentilesCore_df = pd.DataFrame(mPercentilesCore, columns=quant_names)
+vStdCore_series = pd.Series(vStdCore, name='StdCore')
+
+# ------------------------------------
+# Construct Stress Scenario - Gaussian and Simulation Comparison
+# ------------------------------------
+
+# Calculate standard deviation of regression residuals
+sd_errors = np.std(model_segment['Errors'])
+
+# Compute the quantile using Gaussian assumption
+model_segment['LnCore1Percent_Gauss'] = objLinEst.fittedvalues + norm.ppf(0.01) * sd_errors
+
+# Assign the quantile from simulation results
+model_segment['LnCore1Percent_Sim'] = mPercentilesCore[:, 3]
+
+# Apply stress shock to interest rate and adjust simulated quantile accordingly
+dRateShock = 0  # Shock magnitude (can be positive or negative)
+coef_X1M_ZERO_TRY = objLinEst.params['X1M_ZERO_TRY']
+model_segment['LnCore1Percent_Sim'] += coef_X1M_ZERO_TRY * dRateShock
+
+# Visual comparison of Gaussian and Simulated quantiles
+plt.scatter(model_segment['LnCore1Percent_Gauss'], model_segment['LnCore1Percent_Sim'])
+plt.xlabel('LnCore1Percent_Gauss')
+plt.ylabel('LnCore1Percent_Sim')
+plt.title('Comparison of Gauss and Simulated LnCore 1 Percent')
+plt.show()
+
+# Time series plot of original vs. Gaussian estimate
+plt.figure(figsize=(10,6))
+sns.lineplot(data=model_segment, x='DATA_DATE', y='LN_AVERAGE_BALANCE_TL_NEW_PERCAPITA', color='red')
+sns.lineplot(data=model_segment, x='DATA_DATE', y='LnCore1Percent_Gauss', color='blue')
+plt.title('LN_AVERAGE_BALANCE_TL_NEW_PERCAPITA and LnCore1Percent_Gauss')
+plt.show()
+
+# Convert simulated log-values back to original scale
+model_segment['Core1Percent'] = np.exp(model_segment['LnCore1Percent_Sim'])
+
+# Plot of log values (simulated vs. actual)
+plt.figure(figsize=(10,6))
+sns.lineplot(data=model_segment, x='DATA_DATE', y='LN_AVERAGE_BALANCE_TL_NEW_PERCAPITA', color='red')
+sns.lineplot(data=model_segment, x='DATA_DATE', y='LnCore1Percent_Sim', color='blue')
+plt.title('LN_AVERAGE_BALANCE_TL_NEW_PERCAPITA and LnCore1Percent_Sim')
+plt.show()
+
+# Plot of original scale comparison (actual vs. simulated)
+plt.figure(figsize=(10,6))
+sns.lineplot(data=model_segment, x='DATA_DATE', y='AVERAGE_BALANCE_TL_NEW_PERCAPITA', color='red')
+sns.lineplot(data=model_segment, x='DATA_DATE', y='Core1Percent', color='blue')
+plt.title('AVERAGE_BALANCE_TL_NEW_PERCAPITA and Core1Percent')
+plt.show()
+
+# ------------------------------------
+# Calculate Differences and Prepare for Monte Carlo Forecast
+# ------------------------------------
+
+# Calculate monthly log changes in actual data
+model_segment['DeltaLN_AVERAGE_BALANCE_TL_NEW_PERCAPITA'] = (
+    model_segment['LN_AVERAGE_BALANCE_TL_NEW_PERCAPITA'] - model_segment['LAG_LN_AVERAGE_BALANCE_TL_NEW_PERCAPITA']
+)
+
+# Calculate monthly log changes in simulated core estimates
+model_segment['DeltaLnCore'] = np.nan
+model_segment.loc[1:iNHistObs-1, 'DeltaLnCore'] = (
+    model_segment.loc[1:iNHistObs-1, 'LnCore1Percent_Sim'].values -
+    model_segment.loc[0:iNHistObs-2, 'LnCore1Percent_Sim'].values
+)
+
+# Compute historical average monthly change in simulated core
+dMeanDeltaLnCore = model_segment['DeltaLnCore'].mean(skipna=True)
+
+# Adjusted log-differences for Monte Carlo sampling
+delta_ln_core_vals = model_segment.loc[1:iNHistObs-1, 'DeltaLnCore'].values
+adjustment = dMeanDeltaLnCore if dMeanDeltaLnCore > 0 else 0
+mSimDeltaMatrix = np.random.choice(delta_ln_core_vals, size=(iNSim, iNSimStep), replace=True) - adjustment
+
+# Initialize simulation matrix and apply forward stepping
+mSimMatrix = np.empty((iNSim, 1 + iNSimStep))
+mSimMatrix[:, 0] = model_segment.loc[iNHistObs - 1, 'LnCore1Percent_Sim']
+
+for ii in range(1, 1 + iNSimStep):
+    mSimMatrix[:, ii] = mSimMatrix[:, ii - 1] + mSimDeltaMatrix[:, ii - 1]
+
+# ------------------------------------
+# Compute Percentiles for Each Simulation Step
+# ------------------------------------
+
+mPercentiles = np.empty((len(mPercs), 1 + iNSimStep))
+for ii in range(1 + iNSimStep):
+    mPercentiles[:, ii] = np.quantile(mSimMatrix[:, ii], mPercs)
+
+# ------------------------------------
+# Organize Simulation Results into DataFrames
+# ------------------------------------
+
+dfLnCoreSimulation = pd.DataFrame({
+    'Date': pd.date_range(start=dtEnd, periods=iNSimStep + 1, freq='ME')
+})
+
+df_percentiles = pd.DataFrame(mPercentiles.T, columns=[f"quant{p:.3f}" for p in mPercs])
+dfLnCoreSimulation = pd.concat([dfLnCoreSimulation, df_percentiles], axis=1)
+
+# Convert back to original (non-log) values
+dfCoreSimulation = dfLnCoreSimulation.copy()
+cols_to_exp = dfCoreSimulation.columns[1:]
+dfCoreSimulation.loc[:, cols_to_exp] = np.exp(dfCoreSimulation.loc[:, cols_to_exp])
+
+# Melt the DataFrame for visualization
+dfCoreSimulation_lf = dfCoreSimulation.melt(id_vars='Date', var_name='quantile', value_name='Core')
+dfCoreSimulation_lf['quantile_value'] = dfCoreSimulation_lf['quantile'].str[5:].astype(float)
+dfCoreSimulation_lf = dfCoreSimulation_lf[dfCoreSimulation_lf['quantile_value'] <= 0.50]
+
+# ------------------------------------
+# Plot Low-Quantile Forecast Results
+# ------------------------------------
+
+plt.figure(figsize=(12, 6))
+sns.lineplot(data=dfCoreSimulation_lf, x='Date', y='Core', hue='quantile', palette='Spectral', linewidth=2)
+plt.title("Minimum Probable Amount under different conf.level")
+plt.legend(title='Quantile')
+plt.show()
+
+# ------------------------------------
+# Compute Core Percentage and Normalize Simulation
+# ------------------------------------
+
+# Calculate the ratio of core estimate to actual per capita balance
+model_segment['CORE_PERCENTAGE'] = model_segment['Core1Percent'] / model_segment['AVERAGE_BALANCE_TL_NEW_PERCAPITA']
+
+# Normalize simulations based on initial value
+dfCoreSimulation_std = dfCoreSimulation.copy()
+dfCoreSimulation_std.iloc[:, 1:] = dfCoreSimulation_std.iloc[:, 1:] / dfCoreSimulation_std.iloc[0, 1]
+
+# Truncate simulation to regulatory confidence level
+quant_050_idx = dfCoreSimulation_std.columns.get_loc("quant0.500")
+dfCoreSimulation_std = dfCoreSimulation_std.iloc[:, :quant_050_idx]
+
+# ------------------------------------
+# Survival Adjustment for MPA (Minimum Probable Amount)
+# ------------------------------------
+
+dfCoreSimulation_std_surv = dfCoreSimulation_std.copy()
+iNquantCore = dfCoreSimulation_std_surv.shape[1] - 1
+
+# Ensure non-increasing survival paths
+for ij in range(1, iNquantCore + 1): 
+    for ii in range(1, dfCoreSimulation_std_surv.shape[0]):
+        if dfCoreSimulation_std_surv.iat[ii, ij] < dfCoreSimulation_std_surv.iat[ii - 1, ij]:
+            pass
+        else:
+            dfCoreSimulation_std_surv.iat[ii, ij] = dfCoreSimulation_std_surv.iat[ii - 1, ij]
+
+# ------------------------------------
+# Compute Expected Life from Density
+# ------------------------------------
+
+dfDensity = dfCoreSimulation_std_surv.copy()
+dfDensity.iloc[1:, 1:] = dfDensity.iloc[:-1, 1:].values - dfDensity.iloc[1:, 1:].values
+dfDensity.iloc[0, 1:] = np.nan
+dfDensity['iStep'] = np.arange(iNSimStep + 1)
+dfDensity.iloc[:, 1:-1] = dfDensity.iloc[:, 1:-1].multiply(dfDensity['iStep'], axis=0)
+vExpLife = dfDensity.iloc[1:, 1:-1].sum()
+
+# ------------------------------------
+# Normal-Based Conservative Estimate
+# ------------------------------------
+
+vqNorm = model_segment['LnCore1Percent_Sim'].iloc[iNHistObs - 1] + \
+    norm.ppf(0.05) * np.nanstd(model_segment['DeltaLnCore']) * np.sqrt(np.arange(601))
+
+# ------------------------------------
+# Calculate Constrained MPA
+# ------------------------------------
+
+# Parameters for regulatory constraint and confidence level
+dConfLevel = 0.99
+dRegulatoryConstrain = 360
+quant_name = f"quant{format(1 - dConfLevel, '.3f')}"
+idCol_vExpLife = vExpLife.index.get_loc(quant_name)
+iMaxCutOff = dRegulatoryConstrain
+idCol_dfCore = dfCoreSimulation_std_surv.columns.get_loc(quant_name)
+
+# Compute unconstrained and constrained MPA paths
+vMPA_unconstrained = dfCoreSimulation_std_surv.iloc[:, idCol_dfCore]
+vCF_unconstrained = vMPA_unconstrained.iloc[:-1].values - vMPA_unconstrained.iloc[1:].values
+vCF_constrained = vCF_unconstrained[:iMaxCutOff].reshape(-1, 1)
+
+# Pad step names
+def str_pad(num, width):
+    return str(num).zfill(width)
+def nDigits(x):
+    return len(str(abs(int(x))))
+row_names = [f"iStep{str_pad(i, nDigits(iMaxCutOff))}" for i in range(1, iMaxCutOff + 1)]
+
+# Adjust constrained cashflows to ensure full coverage
+vCF_constrained = vCF_constrained.flatten()
+vCF_constrained = vMPA_unconstrained.iloc[iMaxCutOff] / iMaxCutOff + vCF_constrained
+vMPA_constrained = 1 - np.cumsum(vCF_constrained)
+vMPA_constrained = pd.Series(vMPA_constrained, index=row_names)
+
+result_df=pd.DataFrame({
+    'coef':objLinEst.params,
+    'std err':objLinEst.bse,
+    'p':objLinEst.pvalues,
+    'conf_lower':objLinEst.conf_int()[0],
+    'conf_upper':objLinEst.conf_int()[1]
+}).reset_index()
+
+# ------------------------------------
+# Final Output for Debug and Validation
+# ------------------------------------
+
+print(model_segment.loc[model_segment['YEAR_MONTH'] == '2024-12', ['YEAR_MONTH', 'CORE_PERCENTAGE']])
+print(vExpLife)
+print(vMPA_constrained)
+
+# Merge fitted values with simulated and actual log values
+df_view = pd.concat([
+    model_segment[['YEAR_MONTH', 'LN_AVERAGE_BALANCE_TL_NEW_PERCAPITA', 'LnCore1Percent_Sim']],
+    pd.Series(objLinEst.fittedvalues, name='fitted_values')
+], axis=1)
+
+print(df_view.head())
+print(model_segment[['YEAR_MONTH', 'LnCore1Percent_Sim']])
+   
+#exporting results
+filename=f"0_retail_try_nmd_results_00{int(dRateShock*100)}.xlsx"
+with pd.ExcelWriter(filename) as writer:
+    result_df.to_excel(writer, sheet_name='model_result', index=False)
+
+    df_view.to_excel(writer, sheet_name='df_view', index=False)
+    
+    vExpLife_df = vExpLife.reset_index()
+    vExpLife_df.columns = ['quantile', 'Expected_Life']
+    vExpLife_df.to_excel(writer, sheet_name='vExpLife', index=False)
+    
+    vMPA_constrained_df = vMPA_constrained.reset_index()
+    vMPA_constrained_df.columns = ['Step', 'MPA_Constrained']
+    vMPA_constrained_df.to_excel(writer, sheet_name='vMPA_constrained', index=False)
